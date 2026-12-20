@@ -152,6 +152,8 @@ J1939_PGN_TP_DT = 0xEB00
 J1939_PGN_DIAG_A = 0xDA00
 #: PGN for J1939 Diagnostic Message B (PDU1 peer-to-peer, PF=0xDB)
 J1939_PGN_DIAG_B = 0xDB00
+#: PGN for J1939 Proprietary A (PDU1 peer-to-peer, PF=0xEF)
+J1939_PGN_PROP_A = 0xEF00
 
 # TP control byte values (integer constants; the classes share the prefix name)
 J1939_TP_CTRL_RTS = 16  # Request To Send
@@ -2596,6 +2598,369 @@ class J1939SoftSocket(SuperSocket):
         return result  # type: ignore[return-value]
 
 
+class J1939CANDispatcher:
+    """Demultiplex one :class:`J1939SoftSocket` by J1939 addressing.
+
+    A destination-specific parameter group such as PGN 0xEF00
+    (Proprietary A) is a shared channel: several ECUs, and several
+    diagnostic protocols, coexist on the same PGN, and the
+    (destination address, source address) pair in the CAN identifier
+    is what distinguishes one conversation from another. The ECUs
+    demultiplex on that addressing; a tunnel through the PGN has to do
+    the same.
+
+    A :class:`J1939SoftSocket` delivers every message it accepts into
+    a single queue, so it has exactly one consumer. This dispatcher is
+    that consumer for one socket carrying one PGN. It owns the socket,
+    drains it from the shared
+    :class:`~scapy.contrib.isotp.isotp_soft_socket.TimeoutScheduler`
+    (the same polling pattern the J1939 and ISOTP implementations
+    themselves use), and routes each message to a per-session
+    :class:`J1939CANAdapter` endpoint keyed by the message's
+    (source address, destination address):
+
+    * :meth:`session` registers an endpoint for one peer. The peer's
+      replies are addressed to this node's source address, so the
+      destination half of the key defaults to the socket's
+      ``src_addr``; broadcast-addressed traffic from the peer uses
+      ``dst=0xFF``.
+    * A (PGN, source, destination) triple can be registered once.
+      A second registration raises :class:`Scapy_Exception`, so two
+      consumers can never race for the same conversation.
+    * Messages whose PGN is not the dispatcher's, or whose addressing
+      matches no registered session, are dropped and counted in
+      :attr:`dropped`, unless a catch-all endpoint is registered with
+      :meth:`catch_all`, which receives everything unmatched. The
+      default is drop, not delivery: delivering a frame to the wrong
+      session is the failure this class exists to prevent, and a
+      catch-all is an explicit opt-in for monitoring use.
+
+    The dispatcher's view of the bus is the socket's view. With a
+    non-promiscuous socket (the default), the J1939 layer only
+    delivers destination-specific frames addressed to the socket's
+    ``src_addr`` or to the broadcast address, so those are the only
+    destinations a session key can take; frames from other source
+    addresses on the PGN — background traffic from ECUs with no
+    session — arrive here and are dropped or caught as described
+    above. With a promiscuous socket, frames addressed to other
+    destinations also arrive and are treated the same way.
+
+    Demultiplexing stops at the addressing triple. Two diagnostic
+    protocols spoken to the *same* ECU over the same PGN (for example
+    KWP2000 and UDS both on Proprietary A to one source address)
+    share one triple and cannot be separated at this layer; they are
+    distinguished by their payloads, above ISO-TP. Such peers get one
+    session endpoint and one ISO-TP socket, and the protocols share
+    it, exactly as they share the ECU's own demultiplexing.
+
+    :param j1939_socket: the :class:`J1939SoftSocket` to own. Create
+        it with this node's ``src_addr``; a ``pgn`` filter equal to
+        *pgn* is recommended so other PGNs never reach the dispatcher,
+        but the dispatcher also filters on its own PGN, so an
+        unfiltered socket is handled correctly.
+    :param pgn: the parameter group this dispatcher carries,
+        defaulting to :data:`J1939_PGN_PROP_A`.
+    """
+
+    def __init__(self, j1939_socket, pgn=J1939_PGN_PROP_A):
+        # type: (J1939SoftSocket, int) -> None
+        # The scheduler is imported here, not at module level, for the
+        # same reason J1939TPImplementation does it: the ISOTP module
+        # and this module import each other.
+        from scapy.contrib.isotp.isotp_soft_socket import TimeoutScheduler
+        self._TimeoutScheduler = TimeoutScheduler
+
+        self.j1939_socket = j1939_socket
+        self.pgn = pgn
+        self.src_addr = j1939_socket.src_addr
+        self.dropped = 0  # type: int
+        self.closed = False  # type: bool
+        self._sessions = {}  # type: dict
+        self._catch_all = None  # type: J1939CANAdapter
+        self._pump_handle = TimeoutScheduler.schedule(0, self._pump)
+
+    # ── session registration ─────────────────────────────────────────
+
+    def session(self, peer_sa, dst=None):
+        # type: (int, int) -> J1939CANAdapter
+        """Register and return an endpoint for one peer.
+
+        :param peer_sa: the peer's source address; its frames carry
+            this as their source, and this session's frames are
+            addressed to it.
+        :param dst: the destination address the peer's frames carry,
+            defaulting to this node's source address (the normal
+            reply addressing). Pass the broadcast address 0xFF for a
+            peer conversation carried on broadcast-addressed frames.
+        """
+        if self.closed:
+            raise Scapy_Exception("J1939CANDispatcher is closed")
+        if dst is None:
+            dst = self.src_addr
+        key = (peer_sa, dst)
+        if key in self._sessions:
+            raise Scapy_Exception(
+                "J1939CANAdapter session already registered for "
+                "peer 0x%02X dst 0x%02X on PGN 0x%05X"
+                % (peer_sa, dst, self.pgn))
+        endpoint = J1939CANAdapter(self, peer_sa, dst)
+        self._sessions[key] = endpoint
+        return endpoint
+
+    def catch_all(self):
+        # type: () -> J1939CANAdapter
+        """Register and return the endpoint for unmatched messages.
+
+        The catch-all endpoint is receive-only and receives every
+        message on the dispatcher's PGN that no session matched,
+        as CAN frames carrying their original addressing. Registering
+        a second catch-all raises :class:`Scapy_Exception`.
+        """
+        if self.closed:
+            raise Scapy_Exception("J1939CANDispatcher is closed")
+        if self._catch_all is not None:
+            raise Scapy_Exception(
+                "J1939CANDispatcher already has a catch-all endpoint")
+        self._catch_all = J1939CANAdapter(self, None, None)
+        return self._catch_all
+
+    # ── receive pump ─────────────────────────────────────────────────
+
+    def _pump(self):
+        # type: () -> None
+        # Drain the shared socket and route what arrived. This mirrors
+        # the can_recv pattern of the J1939 and ISOTP implementations:
+        # a non-blocking drain, rescheduled on the shared scheduler.
+        if self.closed:
+            return
+        try:
+            while J1939SoftSocket.select([self.j1939_socket], 0):
+                if self.closed:
+                    break
+                msg = self.j1939_socket.recv()
+                if msg is None:
+                    break
+                self._route(msg)
+        except Exception:
+            if not self.closed:
+                log_j1939.warning(
+                    "J1939CANDispatcher pump error", exc_info=True)
+        if self.closed:
+            return
+        if self.j1939_socket.closed:
+            # The socket closed itself (its CAN socket went away);
+            # follow it, as a caller blocked on an endpoint would
+            # otherwise wait on a dispatcher that looks open.
+            self.close()
+            return
+        self._pump_handle = self._TimeoutScheduler.schedule(
+            0.005, self._pump)
+
+    def _route(self, msg):
+        # type: (J1939) -> None
+        # The demultiplexing key is the addressing triple: the PGN
+        # selects this dispatcher, (source, destination) the session.
+        endpoint = None
+        if msg.pgn == self.pgn:
+            endpoint = self._sessions.get((msg.src, msg.dst))
+        if endpoint is None or endpoint.closed:
+            endpoint = self._catch_all
+        if endpoint is None or endpoint.closed:
+            self.dropped += 1
+            log_j1939.debug(
+                "J1939CANDispatcher: dropping unmatched message "
+                "PGN=0x%05X SA=0x%02X DA=0x%02X",
+                msg.pgn, msg.src, msg.dst)
+            return
+        endpoint._deliver(msg)
+
+    # ── lifecycle ────────────────────────────────────────────────────
+
+    def _unregister(self, endpoint):
+        # type: (J1939CANAdapter) -> None
+        for key, value in list(self._sessions.items()):
+            if value is endpoint:
+                del self._sessions[key]
+        if self._catch_all is endpoint:
+            self._catch_all = None
+
+    def close(self):
+        # type: () -> None
+        """Close every endpoint and the wrapped J1939 socket."""
+        if self.closed:
+            return
+        self.closed = True
+        handle, self._pump_handle = self._pump_handle, None
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Scapy_Exception as e:
+                log_j1939.debug("J1939CANDispatcher: pump timer "
+                                "already gone: %s", e)
+        for endpoint in list(self._sessions.values()):
+            endpoint.close()
+        if self._catch_all is not None:
+            self._catch_all.close()
+        self.j1939_socket.close()
+
+
+class J1939CANAdapter(SuperSocket):
+    """One demultiplexed session of a :class:`J1939CANDispatcher`,
+    presented as a CAN socket.
+
+    Instances are created by :meth:`J1939CANDispatcher.session` (and
+    :meth:`J1939CANDispatcher.catch_all`), not directly. The endpoint
+    provides exactly the interface
+    :class:`~scapy.contrib.isotp.ISOTPSoftSocket` requires of its
+    ``can_socket`` — ``send`` of a CAN packet, ``recv`` returning a CAN
+    packet with ``identifier``, ``data`` and ``time``, ``select``, and
+    a ``closed`` attribute — over a private queue fed by the
+    dispatcher, so any number of sessions can be polled independently
+    and no session can consume another session's frames.
+
+    Addressing is the session's registered triple, in both directions:
+
+    * receive: the dispatcher delivers only messages whose (PGN,
+      source, destination) equals the session's (PGN, peer,
+      destination); ``recv`` rebuilds the CAN identifier from the
+      message with :meth:`J1939.to_can`, so the identifier the ISOTP
+      layer checks against its ``rx_id`` is the one the peer sent.
+    * transmit: the frame is sent as a J1939 message stamped with the
+      session's PGN, the dispatcher's source address, and the peer as
+      destination. A CAN packet whose identifier names a different
+      PGN, a different destination, or a different source address is
+      rejected with :class:`Scapy_Exception`: the endpoint is the
+      addressing authority for its session, and a frame that disagrees
+      with the registration is a configuration error, not something to
+      forward silently into another conversation's addressing.
+
+    Only single CAN frames of up to 8 payload bytes cross an endpoint.
+    ISO-TP frames never exceed 8 bytes when CAN FD is disabled, so the
+    J1939 Transport Protocol never engages on the send path (the J1939
+    layer sends payloads of up to 8 bytes as single frames), and
+    ISO-TP performs all segmentation itself, exactly as it does over a
+    plain CAN socket. The ISOTP socket on top must therefore be
+    created with its default ``fd=False``. On the receive path, J1939
+    TP traffic (PGNs 0xEC00/0xEB00) is a different PGN, handled by the
+    J1939 state machine before the short-frame path, and never reaches
+    a session endpoint.
+
+    Closing an endpoint unregisters its session and leaves the
+    dispatcher and the other sessions running; closing the dispatcher
+    closes everything.
+    """
+
+    desc = "One demultiplexed J1939 session presented as a CAN socket"
+
+    def __init__(self, dispatcher, peer_sa, dst):
+        # type: (J1939CANDispatcher, int, int) -> None
+        self.dispatcher = dispatcher
+        self.j1939_socket = dispatcher.j1939_socket
+        self.peer_sa = peer_sa
+        self.dst = dst
+        self.pgn = dispatcher.pgn
+        self.rx_queue = ObjectPipe()  # type: ignore
+        self.ins = self.rx_queue
+        self.outs = self.rx_queue
+        self._closed = False
+
+    # ── lifecycle ─────────────────────────────────────────────────────
+
+    @property
+    def closed(self):
+        # type: () -> bool
+        # The ISOTP implementation polls this attribute to decide
+        # whether to keep its receive loop running.
+        return self._closed or self.dispatcher.closed
+
+    @closed.setter
+    def closed(self, value):
+        # type: (bool) -> None
+        self._closed = value
+
+    def close(self):
+        # type: () -> None
+        if not self._closed:
+            self._closed = True
+            self.dispatcher._unregister(self)
+            try:
+                self.rx_queue.close()
+            except Exception as e:
+                log_j1939.debug("J1939CANAdapter close: %s", e)
+
+    # ── delivery (dispatcher side) ───────────────────────────────────
+
+    def _deliver(self, msg):
+        # type: (J1939) -> None
+        self.rx_queue.send(msg)
+
+    # ── transmit ──────────────────────────────────────────────────────
+
+    def send(self, x):
+        # type: (CAN) -> int
+        """Send one CAN frame under this session's addressing."""
+        if self.peer_sa is None:
+            raise Scapy_Exception(
+                "The catch-all J1939CANAdapter endpoint is receive-only")
+        # Reject oversized payloads before any translation: a frame
+        # longer than 8 bytes would make the J1939 layer engage its
+        # Transport Protocol, which must never carry ISO-TP frames.
+        data = bytes(x.data) if x.data else b""
+        if len(data) > 8:
+            raise Scapy_Exception(
+                "J1939CANAdapter carries single frames of up to 8 bytes; "
+                "got %d bytes (CAN FD must stay disabled)" % len(data))
+
+        # The frame's identifier must agree with the registered
+        # session addressing; the send below stamps that addressing
+        # from the registration, not from the frame.
+        msg = J1939.from_can(x)
+        if (msg.pgn != self.pgn or msg.dst != self.peer_sa or
+                msg.src not in (self.dispatcher.src_addr,
+                                socket.J1939_NO_ADDR)):
+            raise Scapy_Exception(
+                "CAN identifier 0x%08X does not match this session's "
+                "addressing (PGN 0x%05X, peer 0x%02X, source 0x%02X)"
+                % (x.identifier, self.pgn, self.peer_sa,
+                   self.dispatcher.src_addr))
+        out = J1939(data, pgn=self.pgn, src=self.dispatcher.src_addr,
+                    dst=self.peer_sa, priority=msg.priority)
+        self.j1939_socket.send(out)
+        return len(data)
+
+    # ── receive ───────────────────────────────────────────────────────
+
+    def recv(self, x=0xffff):
+        # type: (int) -> CAN
+        """Return the next message routed to this session, as a CAN
+        frame, or None if the endpoint is closed."""
+        # Callers (the ISOTP implementation) only call recv after
+        # select() reported this endpoint readable; the queue blocks
+        # otherwise, as the J1939 socket's own recv does.
+        try:
+            msg = self.rx_queue.recv()
+        except (EOFError, OSError):
+            return None
+        if msg is None:
+            return None
+        return msg.to_can()
+
+    # ── select ────────────────────────────────────────────────────────
+
+    @staticmethod
+    def select(sockets, remain=None):
+        # Map endpoints to their queues, delegate, and map the
+        # readable set back to endpoints.
+        by_queue = {}
+        for sock in sockets:
+            if isinstance(sock, J1939CANAdapter) and not sock.closed:
+                by_queue[sock.rx_queue] = sock
+        if not by_queue:
+            return []
+        ready = select_objects(list(by_queue), remain)
+        return [by_queue[queue] for queue in ready if queue in by_queue]
+
+
 # ---------------------------------------------------------------------------
 # J1939Socket selection
 # ---------------------------------------------------------------------------
@@ -2631,6 +2996,8 @@ def J1939Socket(*args, **kwargs):
 __all__ = [
     "J1939",
     "J1939Ack",
+    "J1939CANAdapter",
+    "J1939CANDispatcher",
     "J1939DiagA",
     "J1939DiagB",
     "J1939Request",
@@ -2649,6 +3016,7 @@ __all__ = [
     "J1939_PGN_ADDRESS_COMMANDED",
     "J1939_PGN_DIAG_A",
     "J1939_PGN_DIAG_B",
+    "J1939_PGN_PROP_A",
     "J1939_PGN_REQUEST",
     "J1939_PGN_TP_CM",
     "J1939_PGN_TP_DT",

@@ -5935,6 +5935,164 @@ try:
 finally:
     can_s.close()
 
+############
+############
++ J1939 Prop-A dispatcher tests
+~ not_pypy
+
+= Prop-A imports and PGN constant
+
+import time as _pa_time
+from scapy.contrib.cansocket_python_can import PythonCANSocket
+from scapy.contrib.j1939 import (
+    J1939, J1939SoftSocket, J1939CANAdapter, J1939CANDispatcher,
+    J1939_PGN_PROP_A,
+)
+from scapy.error import Scapy_Exception
+from scapy.layers.can import CAN
+
+assert J1939_PGN_PROP_A == 0xEF00
+
+= Prop-A frame round-trip through J1939.from_can / to_can
+# A PDU1 EF00 frame: priority 6, DA=0xE6, SA=0xF1.
+
+_pa_msg = J1939(b"\x02\xff\xff", pgn=J1939_PGN_PROP_A, src=0xF1, dst=0xE6,
+                priority=6)
+_pa_can = _pa_msg.to_can()
+assert _pa_can.identifier == 0x18EFE6F1, "id=0x%08X" % _pa_can.identifier
+assert bytes(_pa_can.data) == b"\x02\xff\xff"
+_pa_back = J1939.from_can(_pa_can)
+assert _pa_back.pgn == 0xEF00
+assert _pa_back.src == 0xF1
+assert _pa_back.dst == 0xE6
+assert bytes(_pa_back.data) == b"\x02\xff\xff"
+_pa_raw = J1939.from_can(CAN(identifier=0x18EFE6F1, data=b"\x10\x85"))
+assert _pa_raw.pgn == J1939_PGN_PROP_A and _pa_raw.src == 0xF1
+assert _pa_raw.dst == 0xE6 and bytes(_pa_raw.data) == b"\x10\x85"
+
+= Prop-A adapter session registration and conflicts
+# One dispatcher on a virtual bus; registering the same
+# (PGN, SA, DA) triple twice must raise.
+
+def _pa_node(sa, channel):
+    _cs = PythonCANSocket(interface="virtual", channel=channel,
+                          receive_own_messages=False)
+    _js = J1939SoftSocket(_cs, src_addr=sa, pgn=J1939_PGN_PROP_A)
+    return J1939CANDispatcher(_js, pgn=J1939_PGN_PROP_A)
+
+_pa_disp = _pa_node(0xF1, "j1939-propa-uts-reg")
+_pa_ep = _pa_disp.session(0xE6)
+assert isinstance(_pa_ep, J1939CANAdapter)
+assert _pa_ep.peer_sa == 0xE6 and _pa_ep.dst == 0xF1
+assert _pa_ep.pgn == J1939_PGN_PROP_A and not _pa_ep.closed
+_pa_raised = False
+try:
+    _pa_disp.session(0xE6)
+except Scapy_Exception:
+    _pa_raised = True
+
+assert _pa_raised, "duplicate session registration did not raise"
+_pa_ep_b = _pa_disp.session(0xE6, dst=0xFF)
+assert _pa_ep_b.dst == 0xFF
+_pa_disp.close()
+assert _pa_disp.closed and _pa_ep.closed
+
+= Prop-A adapter transmit stamping and rejection
+# send() stamps the registered triple; a CAN identifier that
+# disagrees, or a payload over 8 bytes, must raise.
+
+_pa_disp2 = _pa_node(0xF1, "j1939-propa-uts-tx")
+_pa_ep2 = _pa_disp2.session(0xE6)
+_pa_sniff = PythonCANSocket(interface="virtual",
+                            channel="j1939-propa-uts-tx",
+                            receive_own_messages=False)
+_pa_ep2.send(CAN(identifier=0x18EFE6F1, data=b"\x10\x85"))
+_pa_got = None
+_pa_deadline = _pa_time.monotonic() + 5
+while _pa_time.monotonic() < _pa_deadline and _pa_got is None:
+    if _pa_sniff.select([_pa_sniff], 0.2):
+        _pa_got = _pa_sniff.recv()
+
+assert _pa_got is not None
+assert _pa_got.identifier == 0x18EFE6F1, "id=0x%08X" % _pa_got.identifier
+assert bytes(_pa_got.data) == b"\x10\x85"
+_pa_raised = False
+try:
+    _pa_ep2.send(CAN(identifier=0x18EF42F1, data=b"\x10\x85"))
+except Scapy_Exception:
+    _pa_raised = True
+
+assert _pa_raised, "identifier naming another peer did not raise"
+_pa_raised = False
+try:
+    _pa_ep2.send(CAN(identifier=0x18EFE6F1, data=b"\x01" * 9))
+except Scapy_Exception:
+    _pa_raised = True
+
+assert _pa_raised, "9-byte payload did not raise"
+_pa_disp2.close()
+_pa_sniff.close()
+
+= Prop-A dispatcher routing, drop counting and catch-all
+# Two peers interleaved on one dispatcher; chatter from an
+# unregistered SA is dropped and counted until a catch-all
+# endpoint is registered, then it is delivered there instead.
+
+def _pa_wait_ep(ep, timeout=5.0):
+    _dl = _pa_time.monotonic() + timeout
+    while _pa_time.monotonic() < _dl:
+        if ep.select([ep], 0.2):
+            return ep.recv()
+    return None
+
+def _pa_peer(sa, channel):
+    _cs = PythonCANSocket(interface="virtual", channel=channel,
+                          receive_own_messages=False)
+    return J1939SoftSocket(_cs, src_addr=sa, pgn=J1939_PGN_PROP_A)
+
+_pa_chan = "j1939-propa-uts-route"
+_pa_disp3 = _pa_node(0xF1, _pa_chan)
+_pa_a = _pa_disp3.session(0xE6)
+_pa_b = _pa_disp3.session(0x42)
+_pa_ecu_a = _pa_peer(0xE6, _pa_chan)
+_pa_ecu_b = _pa_peer(0x42, _pa_chan)
+_pa_chat = _pa_peer(0x99, _pa_chan)
+_pa_ecu_a.send(J1939(b"\xa1", pgn=J1939_PGN_PROP_A, dst=0xF1))
+_pa_ecu_b.send(J1939(b"\xb1", pgn=J1939_PGN_PROP_A, dst=0xF1))
+_pa_ecu_a.send(J1939(b"\xa2", pgn=J1939_PGN_PROP_A, dst=0xF1))
+_pa_f = _pa_wait_ep(_pa_a)
+assert _pa_f is not None and bytes(_pa_f.data) == b"\xa1"
+assert _pa_f.identifier == 0x18EFF1E6, "id=0x%08X" % _pa_f.identifier
+_pa_f = _pa_wait_ep(_pa_a)
+assert _pa_f is not None and bytes(_pa_f.data) == b"\xa2"
+_pa_f = _pa_wait_ep(_pa_b)
+assert _pa_f is not None and bytes(_pa_f.data) == b"\xb1"
+assert _pa_f.identifier == 0x18EFF142, "id=0x%08X" % _pa_f.identifier
+_pa_chat.send(J1939(b"\xc1", pgn=J1939_PGN_PROP_A, dst=0xF1))
+_pa_chat.send(J1939(b"\xc2", pgn=J1939_PGN_PROP_A, dst=0xFF))
+_pa_deadline = _pa_time.monotonic() + 5
+while _pa_time.monotonic() < _pa_deadline and _pa_disp3.dropped < 2:
+    _pa_time.sleep(0.05)
+
+assert _pa_disp3.dropped == 2, "dropped=%d" % _pa_disp3.dropped
+_pa_ca = _pa_disp3.catch_all()
+_pa_chat.send(J1939(b"\xc3", pgn=J1939_PGN_PROP_A, dst=0xF1))
+_pa_f = _pa_wait_ep(_pa_ca)
+assert _pa_f is not None and bytes(_pa_f.data) == b"\xc3"
+assert _pa_f.identifier == 0x18EFF199, "id=0x%08X" % _pa_f.identifier
+assert _pa_disp3.dropped == 2, "dropped=%d" % _pa_disp3.dropped
+_pa_raised = False
+try:
+    _pa_ca.send(CAN(identifier=0x18EFF199, data=b"\x00"))
+except Scapy_Exception:
+    _pa_raised = True
+
+assert _pa_raised, "catch-all endpoint accepted a send"
+_pa_disp3.close()
+_pa_ecu_a.close()
+_pa_ecu_b.close()
+_pa_chat.close()
+
 = Scheduler teardown
 
 from scapy.contrib.isotp.isotp_soft_socket import TimeoutScheduler
