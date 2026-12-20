@@ -100,22 +100,37 @@ class SocketMapper(object):
         self.bus_lock = threading.Lock()
 
     # Maximum time (seconds) to spend reading frames in one read_bus()
-    # call.  On serial interfaces (slcan) the final bus.recv(timeout=0)
-    # when the buffer is empty blocks for the serial port's read timeout
-    # (typically 100ms in python-can's slcan driver).  During that block
-    # the TimeoutScheduler thread cannot run any other callbacks.  By
-    # capping total read time, we ensure the scheduler stays responsive
-    # even on slow serial interfaces with heavy background traffic.
+    # call.  During that time the TimeoutScheduler thread cannot run any
+    # other callbacks.  By capping total read time, we ensure the
+    # scheduler stays responsive even on slow serial interfaces with
+    # heavy background traffic.
     READ_BUS_TIME_LIMIT = 0.020  # 20 ms
+
+    # Timeout (seconds) passed to a single bus.recv() call inside
+    # read_bus().  bus.recv(timeout=0) returns None after a single
+    # _recv_internal() call; on byte-stream interfaces (slcan) that call
+    # can consume part of a frame -- as little as one byte when the
+    # serial backend reports in_waiting == 1, as pyserial's socket://
+    # handler does -- and still return None.  Treating that None as
+    # "bus drained" would advance the byte stream by ~1 byte per
+    # read_bus() call and cap receive throughput far below the wire
+    # rate.  A small positive timeout lets python-can keep reading
+    # until a frame is complete or the slice expires, which is how
+    # blocking recv() on the same bus behaves.  The slice also bounds
+    # how long one read_bus() call blocks on an idle bus (~1 ms, the
+    # same order as one empty recv(timeout=0) on slcan today).
+    READ_BUS_RECV_TIMEOUT = 0.001  # 1 ms
 
     def read_bus(self):
         # type: () -> List[can_Message]
         """Read available frames from the bus, up to READ_BUS_TIME_LIMIT.
 
-        On slow serial interfaces (slcan), bus.recv(timeout=0) can
-        block for ~100ms when the serial buffer is empty (python-can's
-        slcan serial timeout).  This method limits total time spent
-        reading so the TimeoutScheduler thread stays responsive.
+        Each bus.recv() call gets a small positive timeout (see
+        READ_BUS_RECV_TIMEOUT) so that a frame split across multiple
+        reads of a byte-stream interface is assembled within one call
+        instead of being mistaken for an empty bus.  Total time spent
+        reading is limited so the TimeoutScheduler thread stays
+        responsive.
 
         This method does NOT hold pool_mutex but DOES hold bus_lock to
         serialize with send_bus().  This prevents concurrent serial I/O
@@ -127,14 +142,20 @@ class SocketMapper(object):
         deadline = time.monotonic() + self.READ_BUS_TIME_LIMIT
         with self.bus_lock:
             while True:
+                # Stop once the per-call time budget is spent; a single
+                # recv() never waits longer than the remaining budget.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+
+                # Read one frame, letting python-can assemble it from a
+                # byte stream if necessary (see READ_BUS_RECV_TIMEOUT).
                 try:
-                    msg = self.bus.recv(timeout=0)
+                    msg = self.bus.recv(
+                        timeout=min(self.READ_BUS_RECV_TIMEOUT, remaining))
                     if msg is None:
                         break
-                    else:
-                        msgs.append(msg)
-                    if time.monotonic() >= deadline:
-                        break
+                    msgs.append(msg)
                 except Exception as e:
                     if not self.closing:
                         warning("[MUX] python-can exception caught: %s" % e)
