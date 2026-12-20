@@ -1,3 +1,19 @@
+# Fork notice
+
+This is Ben Gardiner's fork of secdev/scapy. It carries J1939 work for
+the NMFTA fleet cyber challenge: a fix for receive starvation in the
+PythonCAN socket multiplexer (`scapy/contrib/cansocket_python_can.py`)
+and a demultiplexer for tunnelling diagnostic protocols over the J1939
+Proprietary A PGN.
+
+`master` tracks upstream master plus this documentation commit. Fixes
+live on feature branches, which are always based on the latest upstream
+master, and are merged into the `dev` integration branch through
+stand-in pull requests. Nothing here is submitted upstream without the
+owner's explicit approval.
+
+---
+
 <!-- start_ppi_description -->
 
 # <img src="https://github.com/secdev/scapy/raw/master/doc/scapy/graphics/scapy_logo.png" width="64" valign="middle" alt="Scapy" />&nbsp;&nbsp; Scapy
